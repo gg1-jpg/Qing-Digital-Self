@@ -276,23 +276,69 @@ def main():
         default="2",
         help="DataLoader 预取因子 (default: 2)",
     )
+    parser.add_argument(
+        "--use_multi_gpu",
+        type=str,
+        default="true",
+        choices=["true", "false"],
+        help="是否使用多GPU分布式训练 (default: true)",
+    )
 
     args = parser.parse_args()
 
+    # 检测GPU数量并设置分布式训练参数
+    gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 1
+    use_multi_gpu = args.use_multi_gpu.lower() == "true" and gpu_count > 1
+    
+    if use_multi_gpu:
+        logger.info(
+            zhcn=f"检测到 {gpu_count} 个GPU，将使用分布式训练",
+            en=f"Detected {gpu_count} GPUs, will use distributed training"
+        )
+    else:
+        logger.info(
+            zhcn=f"使用单GPU训练 (GPU数量: {gpu_count})",
+            en=f"Using single GPU training (GPU count: {gpu_count})"
+        )
+
     env = os.environ.copy()
-    env.update({})
+    
+    if use_multi_gpu:
+        # 设置分布式训练环境变量
+        env.update({
+            "CUDA_VISIBLE_DEVICES": ",".join(str(i) for i in range(gpu_count)),
+            "WORLD_SIZE": str(gpu_count),
+            "RANK": "0",  # 主进程rank
+            "LOCAL_RANK": "0",  # 本地rank
+            "MASTER_ADDR": "127.0.0.1",
+            "MASTER_PORT": "29500",
+            "NCCL_DEBUG": "INFO",  # 启用NCCL调试信息
+            "NCCL_IB_DISABLE": "1",  # 禁用InfiniBand（如果不可用）
+            "NCCL_SOCKET_IFNAME": "lo",  # 使用本地回环接口
+        })
 
     # 清理环境变量中可能存在的triton相关设置
     for key in list(env.keys()):
         if "triton" in key.lower():
             env.pop(key, None)
-
-    # 构建命令行参数（使用torchrun启动分布式训练）
-    cmd = [
-        "torchrun",
-        "--nproc_per_node", str(torch.cuda.device_count() if torch.cuda.is_available() else 1),  # 自动检测GPU数量
-        "--master_port=29500",  # 可以根据需要调整端口
-        "finetune/finetune.py",
+    
+    # 构建命令行参数
+    if use_multi_gpu:
+        cmd = [
+            "torchrun",
+            "--nproc_per_node", str(gpu_count),  # GPU数量
+            "--master_port=29500",  # 主节点端口
+            "--master_addr=127.0.0.1",  # 主节点地址
+            "finetune/finetune.py",
+        ]
+    else:
+        cmd = [
+            "python",
+            "finetune/finetune.py",
+        ]
+    
+    # 添加所有训练参数
+    cmd.extend([
         "--repo_id",
         args.repo_id,
         "--local_dir",

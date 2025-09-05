@@ -426,6 +426,22 @@ def load_model_and_tokenizer(
     if attn_implementation is not None:
         model_kwargs["attn_implementation"] = attn_implementation
 
+    # 检测分布式环境并设置设备映射
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    is_distributed = world_size > 1
+    
+    if is_distributed:
+        # 分布式训练时，每个进程只加载到对应的GPU
+        model_kwargs["device_map"] = {"": local_rank}
+        logger.info(
+            zhcn=f"分布式训练: 模型将加载到GPU {local_rank}",
+            en=f"Distributed training: Model will be loaded to GPU {local_rank}"
+        )
+    else:
+        # 单GPU或多GPU但非分布式时，使用auto设备映射
+        model_kwargs["device_map"] = "auto"
+
     if bnb_config is not None:
         model_kwargs["quantization_config"] = bnb_config
         model = AutoModelForCausalLM.from_pretrained(base_dir, **model_kwargs)
@@ -955,6 +971,20 @@ def main() -> None:
         zhcn="步骤 2/5: 加载模型和分词器...", en="Step 2/5: Load model and tokenizer..."
     )
     log_gpu_memory_usage("开始加载模型")
+    
+    # 检测分布式环境
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    is_distributed = world_size > 1
+    
+    if is_distributed:
+        # 设置当前进程使用的GPU
+        torch.cuda.set_device(local_rank)
+        logger.info(
+            zhcn=f"分布式训练: 使用GPU {local_rank}",
+            en=f"Distributed training: Using GPU {local_rank}"
+        )
+    
     model, tokenizer = load_model_and_tokenizer(
         base_dir,
         use_qlora=args.use_qlora,
@@ -1119,6 +1149,18 @@ def main() -> None:
     log_gpu_memory_usage("开始训练前")
 
     dtype_kwargs = safe_dtype_preference()
+    
+    # 检测是否在分布式环境中运行
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    is_distributed = world_size > 1
+    
+    if is_distributed:
+        logger.info(
+            zhcn=f"检测到分布式训练环境: LOCAL_RANK={local_rank}, WORLD_SIZE={world_size}",
+            en=f"Detected distributed training environment: LOCAL_RANK={local_rank}, WORLD_SIZE={world_size}"
+        )
+    
     training_args = TrainingArguments(
         output_dir=args.output_dir,
         per_device_train_batch_size=args.per_device_train_batch_size,
@@ -1149,6 +1191,15 @@ def main() -> None:
         ),  # 限制预取因子以减少显存占用
         eval_strategy="steps" if eval_dataset is not None else "no",
         eval_accumulation_steps=1,
+        # 分布式训练相关配置
+        ddp_find_unused_parameters=False,  # 提高DDP性能
+        ddp_backend="nccl",  # 使用NCCL后端
+        local_rank=local_rank,  # 设置本地rank
+        deepspeed=None,  # 不使用DeepSpeed
+        fsdp="",  # 不使用FSDP
+        dataloader_drop_last=True,  # 丢弃最后一个不完整的batch
+        save_only_model=True,  # 只保存模型，不保存优化器状态
+        save_safetensors=True,  # 使用safetensors格式保存
     )
 
     trainer = Trainer(
@@ -1161,18 +1212,38 @@ def main() -> None:
     )
 
     train_result = trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
-    trainer.save_model(args.output_dir)
-    tokenizer.save_pretrained(args.output_dir)
+    
+    # 只在主进程中保存模型
+    if not is_distributed or local_rank == 0:
+        trainer.save_model(args.output_dir)
+        tokenizer.save_pretrained(args.output_dir)
+        logger.info(
+            zhcn="模型已保存到主进程",
+            en="Model saved from main process"
+        )
+    else:
+        logger.info(
+            zhcn=f"从进程 {local_rank} 跳过模型保存",
+            en=f"Skipping model save from process {local_rank}"
+        )
+    
     log_gpu_memory_usage("训练完成")
 
     logger.info(zhcn="训练完成!", en="Training completed!")
 
     if args.merge_and_save:
-        merged_dir = merge_and_save(base_dir, args.output_dir)
-        logger.info(
-            zhcn=f"完整模型已保存到: {merged_dir}",
-            en=f"Complete model saved to: {merged_dir}",
-        )
+        # 只在主进程中合并和保存模型
+        if not is_distributed or local_rank == 0:
+            merged_dir = merge_and_save(base_dir, args.output_dir)
+            logger.info(
+                zhcn=f"完整模型已保存到: {merged_dir}",
+                en=f"Complete model saved to: {merged_dir}",
+            )
+        else:
+            logger.info(
+                zhcn=f"从进程 {local_rank} 跳过模型合并",
+                en=f"Skipping model merge from process {local_rank}"
+            )
 
     logger.info(zhcn="所有步骤完成!", en="All steps completed!")
 
